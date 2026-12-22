@@ -1,6 +1,6 @@
 variable "region" {
   type    = string
-  default = "us-east-1"
+  default = "us-east-2"
 }
 
 variable "name" {
@@ -25,6 +25,12 @@ variable "write_path_prefixes" {
   description = "GitHub connector: folders it may write under."
   type        = list(string)
   default     = ["docs/"]
+}
+
+variable "allowed_cidrs" {
+  description = "Source ranges allowed to reach the API: Claude's outbound MCP range. Verify at https://platform.claude.com/docs/en/api/ip-addresses"
+  type        = list(string)
+  default     = ["160.79.104.0/21"]
 }
 
 variable "log_retention_days" {

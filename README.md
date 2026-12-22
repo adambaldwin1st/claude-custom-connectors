@@ -1,20 +1,22 @@
 # Claude connectors (one Lambda, many connectors)
 
-One small AWS Lambda hosts all your custom Claude connectors as remote MCP servers. Each connector has its **own path, tools and secret**, and is added to claude.ai as its **own connector**. Today there is one:
+One small AWS Lambda hosts all your custom Claude connectors as remote MCP servers. Each connector has its **own path, tools and secret**, and is added to claude.ai as its **own connector**. Today there are two:
 
 | Path | Connector | What it does |
 |---|---|---|
 | `/github` | GitHub spec branch | Claude chat **reads** your repos and **writes only to a `spec` branch under `docs/`**. Claude Code reads the same branch. Main is never touched. |
-| `/discord` | *(not migrated yet)* | Planned: move the existing Discord connector here. |
+| `/discord` | Discord notes | Claude reads and posts in a personal Discord notes server through a bot. The bot can edit and delete only **its own** messages (enforced in the server). Tools: `list_channels`, `read_messages`, `post_message`, `edit_message`, `delete_message`, `pin_message`, `unpin_message`. |
 
 Why one Lambda: one deploy, one Terraform state, one set of logs, and back-and-forth chat traffic keeps a single warm instance instead of several cold ones. Trade-off to know: the Lambda's role can read every connector's secrets, and one bad deploy affects all of them. Per-connector secrets and path routing keep them logically separate, not isolated.
 
-Layout: `lambda/app.py` (path router), `lambda/mcp_core.py` (shared MCP plumbing, auth, secrets), `lambda/github_spec.py` (the GitHub tools), `terraform/`.
+Front door: an API Gateway REST API whose resource policy only allows Claude's outbound range (`allowed_cidrs`, default `160.79.104.0/21`; verify at https://platform.claude.com/docs/en/api/ip-addresses). Every path is proxied to the one Lambda, and each connector still checks its own shared secret. From your own machine the URL returns 403; see "Smoke test".
+
+Layout: `lambda/app.py` (path router), `lambda/mcp_core.py` (shared MCP plumbing, auth, secrets), `lambda/github_spec.py` and `lambda/discord_notes.py` (the tools), `terraform/`.
 
 ### Adding another connector (e.g. Discord)
-1. New module `lambda/discord_notes.py` exposing `TOOLS`, `SERVER_INFO`, `shared_secret()` (copy the shape of `github_spec.py`; use `mcp_core.get_secret`).
-2. In `lambda/app.py`: import it and add `"/discord": discord_notes` to `CONNECTORS`.
-3. In `terraform/main.tf`: add its secret slots to `local.secret_params` and its env vars (parameter names) to the function's `environment`; add its URL to `outputs.tf`.
+1. New module `lambda/<name>.py` exposing `TOOLS`, `SERVER_INFO`, `shared_secret()` (copy the shape of `discord_notes.py`; use `mcp_core.get_secret`). Raise `mcp_core.ToolError` for errors that are safe to show Claude.
+2. In `lambda/app.py`: import it and add `"/<name>": <module>` to `CONNECTORS`.
+3. In `terraform/main.tf`: add its secret slots to `local.secret_params` and its env vars (parameter names) to the function's `environment`; add its URL to `outputs.tf`. Add its test file name to the `excludes` of `archive_file`.
 4. Add tests, deploy, fill in secrets, add the connector in claude.ai with its own URL and secret.
 
 ## The handoff (how we use it)
@@ -25,6 +27,8 @@ Layout: `lambda/app.py` (path router), `lambda/mcp_core.py` (shared MCP plumbing
 5. Edits are a handoff, never simultaneous: chat edits the spec between Claude Code sessions. If Claude Code needs a decision changed, it tells you, and the chat updates the spec.
 
 ## What the connector can and cannot do
+Discord connector: the own-message rule (`require_own_message`) is checked in the server before every edit or delete, so a message authored by a human is refused even if the bot has Discord permission. Pinning works on any message. Covered by `lambda/test_discord.py`, including a mutation check of that guard.
+
 GitHub connector tools: `get_config`, `list_files`, `read_file`, `write_file`, `compare_with_default`.
 
 - Only repos in `ALLOWED_REPOS`.
@@ -40,14 +44,13 @@ GitHub connector tools: `get_config`, `list_files`, `read_file`, `write_file`, `
 Everything below works from a browser plus a terminal with AWS access. No GitHub credentials on your work machine.
 
 1. **GitHub token** (browser, GitHub → Settings → Developer settings → Fine-grained tokens). Resource owner: you. Repositories: *Only select repositories* → the two repos. Permissions: **Contents: Read and write**, nothing else (Metadata read is automatic). Expiry 90 days. Copy it once; do not paste it into chat.
-2. **State bucket** (once per AWS account; skip if you already have one from the Discord connector and just pick a new `key`):
+2. **State bucket** (once per AWS account; skip if you already have one, such as the one the old Discord bot repo created, and just use a new `key`):
    ```
-   aws s3api create-bucket --bucket YOUR-UNIQUE-TFSTATE-BUCKET --region us-east-1
+   aws s3api create-bucket --bucket YOUR-UNIQUE-TFSTATE-BUCKET --region us-east-2 --create-bucket-configuration LocationConstraint=us-east-2
    aws s3api put-bucket-versioning --bucket YOUR-UNIQUE-TFSTATE-BUCKET --versioning-configuration Status=Enabled
    aws s3api put-bucket-encryption --bucket YOUR-UNIQUE-TFSTATE-BUCKET --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
    aws s3api put-public-access-block --bucket YOUR-UNIQUE-TFSTATE-BUCKET --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
    ```
-   (Outside us-east-1, add `--create-bucket-configuration LocationConstraint=<region>` to the first command.)
 3. **Deploy:**
    ```
    cd terraform
@@ -56,23 +59,30 @@ Everything below works from a browser plus a terminal with AWS access. No GitHub
    terraform plan
    terraform apply
    ```
-   Note the `connector_urls` output (the GitHub one ends in `/github`).
+   Note the `connector_urls` output (`/github` and `/discord`). The default region is us-east-2 (`var.region`).
 4. **Put the secrets in** (once; Terraform created placeholder slots and ignores later changes):
    ```
    aws ssm put-parameter --overwrite --type SecureString --name /claude-connectors/github/token         --value 'PASTE_GITHUB_TOKEN'
    aws ssm put-parameter --overwrite --type SecureString --name /claude-connectors/github/shared-secret --value "$(openssl rand -hex 32)"
-   aws ssm get-parameter --with-decryption --name /claude-connectors/github/shared-secret --query Parameter.Value --output text
+   aws ssm put-parameter --overwrite --type SecureString --name /claude-connectors/discord/bot-token     --value 'PASTE_DISCORD_BOT_TOKEN'
+   aws ssm put-parameter --overwrite --type SecureString --name /claude-connectors/discord/shared-secret --value "$(openssl rand -hex 32)"
+   aws ssm get-parameter --with-decryption --name /claude-connectors/github/shared-secret  --query Parameter.Value --output text
+   aws ssm get-parameter --with-decryption --name /claude-connectors/discord/shared-secret --query Parameter.Value --output text
    ```
-   The last command prints the shared secret so you can paste it into claude.ai in step 5. The Lambda caches secrets for 5 minutes.
-5. **Add to claude.ai:** Settings → Connectors → Add custom connector. Name `GitHub spec`, URL = the `connector_urls.github` output. For authentication, use the option that sends a static header or API key, with the shared secret. **I have not confirmed which auth options your account's form offers** (same open question as the Discord connector). If the form only offers OAuth, this server needs an OAuth layer added, which is not built.
+   Add `--region us-east-2` to each command if your CLI default region differs. The last two commands print the shared secrets so you can paste them into claude.ai in step 5. The Lambda caches secrets for 5 minutes. The Discord bot is the one from the old `claude-discord-bot` repo (View Channels, Send Messages, Read Message History, Manage Messages; Message Content Intent on), so its existing token can be reused.
+5. **Add to claude.ai:** Settings → Connectors → Add custom connector. Add one per connector: `GitHub spec` with the `connector_urls.github` output, and `Discord notes` with `connector_urls.discord`, each with its own secret. Editing a custom connector means removing and re-adding it. Turn off write tools when using Research mode. For authentication, use the option that sends a static header or API key, with the shared secret. **I have not confirmed which auth options your account's form offers** (same open question as the Discord connector). If the form only offers OAuth, this server needs an OAuth layer added, which is not built.
 6. **One-time `CLAUDE.md` edit** on `main` of each repo, via the GitHub website (snippet below).
 7. **Smoke test in chat:** ask Claude to run `get_config`, then `compare_with_default` for each repo, then write `docs/SPEC.md` from the Project's `claude/SPEC.md`. That write creates the `spec` branch, so no manual upload is needed.
 
-If Terraform rejects `invoked_via_function_url`, run `terraform init -upgrade`; if it is still rejected, delete that resource from `main.tf` and run:
+**Smoke test** (from your machine the call is blocked by the IP allowlist and returns 403, which is expected). To test, temporarily add your IP with `terraform apply -var 'allowed_cidrs=["160.79.104.0/21","<your.ip>/32"]'`, run the call below, then apply again without it. Or invoke the Lambda directly with `aws lambda invoke`.
 ```
-aws lambda add-permission --function-name claude-connectors --statement-id AllowPublicInvokeViaFunctionUrl \
-  --action lambda:InvokeFunction --principal '*' --invoked-via-function-url
+curl -sS -X POST "$(terraform output -json connector_urls | jq -r .discord)" \
+  -H "x-api-key: $DISCORD_SECRET" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
+
+## Migrating from the old `claude-discord-bot` stack
+That stack (`discord-notes-mcp`: its own Lambda, API Gateway, SSM parameters and Terraform state) is independent of this one, so both can run side by side. Suggested order: deploy this repo, copy the bot token into `/claude-connectors/discord/bot-token`, smoke test `/discord`, add it in claude.ai as a new connector, confirm it works, remove the old connector, then `terraform destroy` the old stack. Its `bootstrap/` state bucket is shared and should stay.
 
 ## `CLAUDE.md` snippet (add to both repos on main)
 ```
@@ -93,11 +103,11 @@ When a conversation produces or changes a decision, before ending: use the GitHu
 ## Operating notes
 - **Rotate the GitHub token:** create a new fine-grained token, `put-parameter --overwrite` it (step 4), delete the old one on GitHub. **Rotate the shared secret:** overwrite it, then update the connector in claude.ai.
 - **Cost:** a handful of requests a day is effectively free (Lambda, a few SSM reads, CloudWatch logs). Check current AWS pricing for your account.
-- **Optional hardening:** if you can allowlist Anthropic's outbound IPs, put them in front (WAF or API Gateway; Function URLs do not support IP rules directly). I have not looked up the current ranges. The shared secret is the main control.
+- **IP allowlist:** the API Gateway policy limits callers to `allowed_cidrs`. If Anthropic changes its outbound range, update the variable and apply. The shared secret remains the primary control.
 - **Logs:** CloudWatch group `/aws/lambda/claude-connectors`. Tool errors are returned to Claude as messages; unexpected errors are logged without secrets.
 
 ## Not verified
-- Terraform was **not** run (not installable in the build workspace). Files passed a bracket/quote sanity check only. Run `terraform validate` first.
+- `terraform init -backend=false` and `terraform validate` pass. `terraform plan` and `apply` have **not** been run against AWS.
 - `archive_file` with `source_dir` + `excludes` is used to skip the tests; confirm the zip contains `app.py`, `mcp_core.py`, `github_spec.py` and no `test_app.py` (`unzip -l terraform/build/lambda.zip`).
 - The Lambda was tested against a fake GitHub that mimics the Contents/Refs/Compare APIs, not the real GitHub.
 - MCP behaviour was tested against the protocol shape (initialize, tools/list, tools/call, notifications), not against claude.ai itself.

@@ -2,6 +2,6 @@
 # Usage: terraform init -backend-config=backend.hcl
 bucket       = "YOUR-UNIQUE-TFSTATE-BUCKET"
 key          = "claude-connectors/terraform.tfstate"
-region       = "us-east-1"
+region       = "us-east-2"
 encrypt      = true
 use_lockfile = true
