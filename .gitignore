@@ -1,0 +1,5 @@
+terraform/.terraform/
+terraform/build/
+terraform/backend.hcl
+*.tfstate*
+__pycache__/
